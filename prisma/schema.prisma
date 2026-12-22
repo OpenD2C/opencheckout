@@ -1,0 +1,590 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Session {
+  id            String    @id
+  shop          String
+  state         String
+  isOnline      Boolean   @default(false)
+  scope         String?
+  expires       DateTime?
+  accessToken   String
+  userId        BigInt?
+  firstName     String?
+  lastName      String?
+  email         String?
+  accountOwner  Boolean   @default(false)
+  locale        String?
+  collaborator  Boolean?  @default(false)
+  emailVerified Boolean?  @default(false)
+  collectionId  String?
+  collectionTitle String?
+  /// Cached collection products for checkout modal (JSON array)
+  checkoutCollectionProductsJson String?
+  heroSquareColor String?
+  brandLeftText String?
+  brandRightText String?
+  brandLeftColor String?
+  brandRightColor String?
+  brandLeftWeight Int?
+  brandRightWeight Int?
+  brandLogoMode String?
+  brandLogoDataUrl String?
+  /// Checkout modal colour palette: blue | yellow | red | green | black | purple
+  checkoutPalette String? @default("blue")
+  /// JSON array of trust marquee items: [{ text, icon, alt }, …] (3 slots)
+  checkoutTrustMarqueeJson String?
+  /// JSON last-time offer: { productId, variantId, title, image, unitPriceMinor, discountPercent }
+  checkoutLastTimeOfferJson String?
+  /// JSON delivery options: { enabled, options: [{ id, enabled, name, badge, addDays, priceMinor, isDefault }] }
+  checkoutDeliveryOptionsJson String?
+  /// Show "View Journey" strip on order summary (default on)
+  checkoutJourneyEnabled Boolean? @default(true)
+  /// JSON review card: { rating, reviewCount, statement, reviewerName, profileImage }
+  checkoutReviewCardJson String?
+  /// Show WhatsApp order updates card on checkout main screen (default on)
+  checkoutWhatsappUpdatesEnabled Boolean? @default(true)
+  /// Show coupons card on checkout main screen (default on)
+  checkoutCouponsEnabled Boolean? @default(true)
+  /// Show gift packaging / GST bill carousel on checkout main screen (default on)
+  checkoutBillingExtrasEnabled Boolean? @default(true)
+  /// Skip OTP on login — phone step goes straight to checkout main (default off)
+  checkoutSkipOtpEnabled Boolean? @default(false)
+  /// Skip MapMyIndia / Mappls map step — address form only (default off)
+  checkoutSkipMapmyindiaEnabled Boolean? @default(false)
+  /// JSON policy cards: { cards: [{ title, description, link }] } (3 slots)
+  checkoutPolicyCardsJson String?
+  /// Expiring offline tokens (apps created on/after 1 Dec 2026)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
+}
+
+/// Checkout / OTP shopper profile, scoped per Shopify store (`shop` = myshopify.com domain).
+/// Sync Shopify Admin `customer` fields when available; `phoneE164` ties to OTP verification.
+model Customer {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// Same identifier as `Session.shop` (e.g. cool-store.myshopify.com)
+  shop String
+
+  /// E.164 normalized phone after OTP (e.g. +919876543210)
+  phoneE164       String?
+  phoneVerifiedAt DateTime?
+
+  /// Admin API GID, e.g. gid://shopify/Customer/123456789
+  shopifyCustomerId       String? @unique
+  /// Numeric id from `legacyResourceId` (REST-style / some UIs)
+  shopifyLegacyResourceId String?
+
+  email         String?
+  verifiedEmail Boolean?
+  firstName     String?
+  lastName      String?
+  displayName   String?
+
+  /// Saved delivery addresses (UI: Home / Work / Others; multiple per phone).
+  addresses Address[]
+
+  checkoutSessions CheckoutSession[]
+
+  /// Shopify `numberOfOrders`
+  ordersCount Int?
+  /// Lifetime spend: `amountSpent.amount` as string (GraphQL Money; avoids SQLite decimal limits)
+  amountSpent         String?
+  amountSpentCurrency String?
+  /// Optional: last order GID / name for UX (`lastOrder { name id }`)
+  lastShopifyOrderId   String?
+  lastShopifyOrderName String?
+
+  /// CustomerAccountState: ENABLED, DISABLED, INVITED, DECLINED, etc.
+  state       String?
+  taxExempt   Boolean?
+  /// Parsed from Admin API `tags` (string array → JSON array of strings)
+  tags        Json?
+  /// Merchant-visible note from Shopify
+  note        String?
+
+  acceptsEmailMarketing Boolean?
+  acceptsSmsMarketing   Boolean?
+
+  /// Shopify customer `createdAt` / `updatedAt` (ISO from API)
+  shopifyCreatedAt DateTime?
+  shopifyUpdatedAt DateTime?
+  /// When this row was last refreshed from Shopify GraphQL
+  lastSyncedAt DateTime?
+
+  /// JSON delivery preferences: { saveForFutureOrders, prefs, customNote, alternativeNumber }
+  deliveryPreferencesJson String?
+
+  @@index([shop])
+  @@index([shop, phoneE164])
+  @@index([shop, email])
+}
+
+/// Delivery / billing-style address book entry; many per `Customer`.
+model Address {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  /// UI label: HOME, WORK, OTHER, or custom text.
+  label            String
+  isDefault        Boolean   @default(false)
+  isFrequentlyUsed Boolean   @default(false)
+  /// Denormalized flag for badges; only one should be true per customer (enforce in app).
+  isLastUsed       Boolean   @default(false)
+  /// When shopper last picked this address (sorting / "last used" without relying on boolean alone).
+  lastUsedAt       DateTime?
+
+  fullName         String
+  /// Contact at this address (often same as `Customer.phoneE164`; stored for card display / OTP overrides).
+  phone            String?
+  email            String?
+  alternativePhone String?
+
+  pincode      String
+  /// State / UT as entered in UI (e.g. Jammu and Kashmir).
+  state        String
+  city         String
+  houseFlatNo  String?
+  landmark     String?
+  /// Long line: area, sector, village, society, etc.
+  locality     String?
+
+  latitude  Float?
+  longitude Float?
+
+  countryCode String? @default("IN")
+
+  @@index([customerId])
+  @@index([customerId, isDefault])
+  @@index([customerId, label])
+}
+
+/// Per-store payment processor credentials (Easebuzz, Razorpay, etc.).
+model PaymentProcessorIntegration {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop      String
+  processor String
+
+  enabled   Boolean @default(false)
+  isPrimary Boolean @default(false)
+
+  /// Easebuzz: merchant key; other processors may reuse as key id.
+  merchantKey String?
+  /// Easebuzz: salt.
+  salt        String?
+  /// `test` or `production` (Easebuzz pay_mode).
+  environment String?
+
+  merchantAccountName String?
+  webhookSecret       String?
+
+  @@unique([shop, processor])
+  @@index([shop])
+}
+
+/// Partial COD (pay upfront via Easebuzz, balance on delivery) — per-store merchant settings.
+model PartialCodSettings {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop String @unique
+
+  enabled Boolean @default(false)
+
+  /// fixed | percent
+  chargeType String @default("fixed")
+
+  /// When chargeType=fixed: upfront amount in minor units (paise).
+  chargeValueMinor Int @default(0)
+
+  /// When chargeType=percent: 0–100 (% of cart total paid upfront).
+  chargePercent Float @default(0)
+}
+
+/// Per checkout payment-option card: enable + processor preference 1/2 (Easebuzz / Razorpay).
+model CheckoutPaymentMethodSettings {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop String @unique
+
+  /// JSON map: { upi: { enabled, preference1, preference2 }, cards: {...}, ... }
+  methodsJson String
+}
+
+/// Acme checkout modal: hide full COD when any enabled rule matches (OR).
+model CodHideRules {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop String @unique
+
+  /// Master COD switch: false hides full COD in the checkout (partial COD is separate).
+  fullCodEnabled Boolean @default(true)
+
+  cartTotalAboveEnabled Boolean @default(false)
+  cartTotalAboveMinor   Int     @default(0)
+
+  cartTotalBelowEnabled Boolean @default(false)
+  cartTotalBelowMinor   Int     @default(0)
+
+  pincodeListEnabled Boolean @default(false)
+  pincodeList        String?
+
+  addressLengthBelowEnabled Boolean @default(false)
+  addressLengthBelowMin     Int     @default(0)
+
+  hideProductsEnabled Boolean @default(false)
+  /// JSON array: [{ "id": "gid://shopify/Product/…", "title": "…" }]
+  hideProductsJson            String?
+  /// JSON array of variant numeric ids (all variants of selected products)
+  hideProductVariantIdsJson   String?
+}
+
+/// App-owned checkout cart session (not Shopify AJAX cart). Source of truth until order is placed.
+model CheckoutSession {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop     String
+  /// active | paying | completed | abandoned | expired
+  status   String   @default("active")
+  currency String   @default("INR")
+
+  expiresAt DateTime?
+
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
+  phoneE164    String?
+  /// Anonymous browser id (localStorage) before OTP links a customer.
+  browserToken String?
+
+  subtotalMinor Int @default(0)
+  itemCount     Int @default(0)
+  /// Sum of applied coupon discounts (minor units).
+  discountMinor Int @default(0)
+  /// subtotalMinor - discountMinor (+ shipping/fees later).
+  totalMinor    Int @default(0)
+
+  ipAddress  String?
+  /// Often unavailable on web; reserved for native apps or future clients.
+  macAddress String?
+
+  userAgent              String?
+  deviceType             String?
+  deviceOs               String?
+  deviceOsVersion        String?
+  deviceBrowser          String?
+  deviceBrowserVersion   String?
+  deviceBrand            String?
+  deviceModel            String?
+  deviceRaw              Json?
+
+  /// Optional fingerprint of initial Shopify /cart.js payload for debugging drift.
+  shopifyCartFingerprint String?
+
+  /// Ad click data from the storefront when the checkout opened:
+  /// { params: { utm_*, fbclid, gclid }, fbp, fbc, landing_page, referrer, page_url, captured_at, consent }
+  attribution Json?
+
+  lineItems      CheckoutLineItem[]
+  coupons        CheckoutSessionCoupon[]
+  paymentDrafts  CheckoutPaymentDraft[]
+
+  @@index([shop])
+  @@index([shop, status])
+  @@index([shop, phoneE164])
+  @@index([browserToken])
+  @@index([expiresAt])
+}
+
+/// Line items for a checkout session (variant + qty + price snapshot).
+model CheckoutLineItem {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  checkoutSessionId String
+  checkoutSession   CheckoutSession @relation(fields: [checkoutSessionId], references: [id], onDelete: Cascade)
+
+  /// Shopify variant numeric id (from cart.js `variant_id` / `id`).
+  variantId         String
+  shopifyVariantGid String?
+
+  quantity       Int
+  unitPriceMinor Int
+  lineTotalMinor Int
+
+  title        String
+  variantTitle String?
+  sku          String?
+  imageUrl     String?
+
+  sortOrder Int @default(0)
+
+  @@unique([checkoutSessionId, variantId])
+  @@index([checkoutSessionId])
+}
+
+/// Coupons / discount codes applied to a checkout session.
+model CheckoutSessionCoupon {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  checkoutSessionId String
+  checkoutSession   CheckoutSession @relation(fields: [checkoutSessionId], references: [id], onDelete: Cascade)
+
+  code  String
+  title String?
+
+  /// fixed_amount | percentage | free_shipping
+  discountType    String @default("fixed_amount")
+  /// Discount in minor units (paise); for percentage, store computed amount here.
+  discountMinor   Int    @default(0)
+  discountPercent Float?
+
+  appliedAt DateTime @default(now())
+
+  @@unique([checkoutSessionId, code])
+  @@index([checkoutSessionId])
+}
+
+/// Pending checkout captured when Easebuzz payment starts; completed after successful pay.
+model CheckoutPaymentDraft {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop   String
+  txnid  String @unique
+  status String @default("pending") // pending | completing | completed
+
+  amountMinor Int
+  currency    String @default("INR")
+
+  payload Json
+
+  checkoutSessionId String?
+  checkoutSession   CheckoutSession? @relation(fields: [checkoutSessionId], references: [id], onDelete: SetNull)
+
+  shopifyOrderId   String?
+  shopifyOrderName String?
+  statusPageUrl    String?
+
+  @@index([shop])
+  @@index([shop, status])
+  @@index([checkoutSessionId])
+}
+
+/// Opaque recovery link for abandoned-checkout WhatsApp / email CTAs.
+model CheckoutRecoveryLink {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  token String @unique
+
+  shop              String
+  checkoutSessionId String
+  discountCode      String?
+
+  /// When WhatsApp recovery message was sent (timer start). Falls back to createdAt.
+  whatsappSentAt DateTime?
+
+  /// Public storefront origin used when minting the branded URL (e.g. https://your-store.com)
+  storefrontOrigin String?
+
+  expiresAt DateTime
+  usedAt    DateTime?
+  useCount  Int       @default(0)
+
+  @@index([shop])
+  @@index([checkoutSessionId])
+  @@index([expiresAt])
+}
+
+/// Merchant settings for abandoned-checkout WhatsApp + discount recovery.
+model AbandonedCheckoutSettings {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop String @unique
+
+  whatsappEnabled Boolean @default(false)
+  /// Zoko template id
+  whatsappTemplateId       String  @default("checkout_reminder_001")
+  whatsappTemplateLanguage String  @default("en")
+  /// JSON map of template arg index → field key (name, store, recoveryUrl, imageUrl, discountCode, …)
+  whatsappVariableMapJson  String  @default("{}")
+
+  discountEnabled Boolean @default(false)
+  /// percent | fixed
+  discountType  String @default("percent")
+  /// percent 1–100, or fixed amount in major units (rupees)
+  discountValue Float  @default(10)
+
+  /// Optional WhatsApp template header image (data URL). Served publicly for Zoko.
+  whatsappHeaderImageDataUrl String?
+
+  storefrontOrigin String?
+}
+
+/// Log of WhatsApp recovery messages (for stats).
+model AbandonedCheckoutWhatsAppSend {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  shop              String
+  checkoutSessionId String
+  phoneE164         String?
+  templateId        String
+  status            String  @default("sent")
+  recoveryToken     String?
+  zokoMessageId     String?
+
+  @@index([shop])
+  @@index([shop, createdAt])
+  @@index([checkoutSessionId])
+}
+
+
+/// Every WhatsApp message sent by the app (abandoned / cod / tracking), for the WhatsApp page.
+model WhatsAppMessage {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop              String
+  /// abandoned | cod | tracking
+  kind              String
+  /// checkoutSessionId, order id, or order id + ":" + tracking number
+  refId             String
+  phoneE164         String
+  customerName      String?
+  orderName         String?
+  templateName      String
+  /// plivo | zoko
+  provider          String  @default("plivo")
+  providerMessageId String?
+  /// queued | sent | delivered | read | failed | dry_run
+  status            String  @default("queued")
+  errorCode         String?
+  headerImageUrl    String?
+  bodyText          String?
+  buttonText        String?
+  buttonUrl         String?
+
+  @@unique([shop, kind, refId])
+  @@index([shop, createdAt])
+  @@index([shop, phoneE164])
+  @@index([status])
+}
+
+/// Tracking page: Meta pixel + Conversions API settings, and ad-click data on orders.
+model TrackingSettings {
+  shop      String   @id
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  metaEnabled       Boolean @default(false)
+  metaPixelId       String?
+  /// Conversions API access token. Server only; never sent to the browser.
+  metaAccessToken   String?
+  /// Events Manager "Test events" code; while set, events also show under Test events.
+  metaTestEventCode String?
+
+  eventInitiateCheckout Boolean @default(true)
+  eventAddPaymentInfo   Boolean @default(true)
+  eventPurchase         Boolean @default(true)
+  /// Extra custom events next to Purchase (off by default)
+  eventPrepaidPurchase  Boolean @default(false)
+  eventCodPurchase      Boolean @default(false)
+
+  /// Also fire the browser pixel on the store page, with the same event IDs as the server.
+  metaBrowserEvents Boolean @default(true)
+  /// Save UTMs / fbclid / landing page on Shopify orders (note attributes + tags).
+  orderAttribution  Boolean @default(true)
+}
+
+/// One row per event sent (or attempted) to Meta. event_id is unique per shop, so nothing is sent twice.
+model MetaEventLog {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  shop              String
+  eventName         String
+  eventId           String
+  checkoutSessionId String?
+  orderName         String?
+  valueMinor        Int?
+  /// pending | sent | failed | skipped
+  status            String  @default("pending")
+  test              Boolean @default(false)
+  httpStatus        Int?
+  response          String?
+  /// Browser copy handed to the store page (fired at most once).
+  browserPayload    Json?
+  browserFired      Boolean @default(false)
+
+  @@unique([shop, eventId])
+  @@index([shop, createdAt])
+  @@index([checkoutSessionId])
+}
+
+/// WhatsApp AI assistant (Plivo flow → /api/whatsapp/ai): every customer message and bot reply.
+model WhatsAppAiTurn {
+  id             String   @id @default(cuid())
+  createdAt      DateTime @default(now())
+  shop           String
+  phoneE164      String
+  conversationId String?
+  flowRunId      String?
+  /// user | assistant
+  role           String
+  text           String
+  /// Sender confirmed through Plivo's Message API (order lookups allowed)
+  verified       Boolean  @default(false)
+  model          String?
+  inputTokens    Int?
+  outputTokens   Int?
+  latencyMs      Int?
+  error          String?
+
+  @@index([shop, phoneE164, createdAt])
+  @@index([createdAt])
+}
+
+/// On/off switches for COD and tracking WhatsApp messages (abandoned uses AbandonedCheckoutSettings).
+model WhatsAppSettings {
+  shop              String    @id
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  codEnabled        Boolean   @default(false)
+  codEnabledAt      DateTime?
+  trackingEnabled   Boolean   @default(false)
+  trackingEnabledAt DateTime?
+}

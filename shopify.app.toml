@@ -1,0 +1,43 @@
+# OpenCheckout. Run `shopify app config link` to fill client_id from your own Partner app.
+# Learn more: https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = ""
+name = "opencheckout"
+application_url = "https://checkout.example.com"
+embedded = true
+
+[build]
+automatically_update_urls_on_dev = true
+include_config_on_deploy = true
+
+[webhooks]
+api_version = "2026-01"
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/app/scopes_update"
+  topics = [ "app/scopes_update" ]
+
+  [[webhooks.subscriptions]]
+  uri = "/webhooks/app/uninstalled"
+  topics = [ "app/uninstalled" ]
+
+[access_scopes]
+# Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
+scopes = "read_checkouts,read_customers,read_orders,read_products,read_themes,write_checkouts,write_customers,write_orders,write_products,write_themes"
+
+[auth]
+redirect_urls = [
+  "https://checkout.example.com/auth/callback",
+  "https://checkout.example.com/auth/shopify/callback",
+  "https://checkout.example.com/api/auth/callback"
+]
+
+# Servers the checkout embed loads from or calls on the storefront.
+[network_access]
+allowed_sources = [
+  "https://checkout.example.com",
+  "https://checkout.razorpay.com",
+  "https://api.razorpay.com",
+  "https://ebz-static.s3.ap-south-1.amazonaws.com",
+  "https://pay.easebuzz.in"
+]

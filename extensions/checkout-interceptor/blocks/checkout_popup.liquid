@@ -1,0 +1,1574 @@
+{% comment %}
+  Acme Checkout Popup - App Embed Block
+  This intercepts cart/checkout button clicks and shows our custom checkout flow
+{% endcomment %}
+
+<div id="acme-checkout-embed" {{ block.shopify_attributes }}>
+  {% if block.settings.enable_checkout_popup %}
+    <!-- Modal will be injected here by JavaScript -->
+    <div id="acme-modal-container" style="display: none;"></div>
+    
+    <!-- Configuration passed to script -->
+    <script>
+      // Auto-detect app URL - try multiple options
+      function getAppUrl() {
+        const configuredUrl = '{{ block.settings.app_url }}';
+        if (configuredUrl && configuredUrl !== 'https://your-app.ngrok.io' && configuredUrl.trim() !== '') {
+          // Trailing slash + `/checkout/modal` becomes `//checkout/modal` → React Router 404
+          return configuredUrl.trim().replace(/\/+$/, '');
+        }
+        
+        // Try to detect from common dev server URLs
+        // Check if we're in development (localhost or ngrok)
+        if (window.location.hostname === 'localhost' || window.location.hostname.includes('127.0.0.1')) {
+          // If on localhost, try common dev ports
+          return 'http://localhost:3000';
+        }
+        
+        // Fallback: try to get from Shopify app bridge or other sources
+        if (window.Shopify && window.Shopify.appBridge) {
+          // Shopify might have the app URL
+          return window.location.origin;
+        }
+        
+        // Last resort: show error
+        console.error('Acme: App URL not configured! Please set it in theme editor.');
+        return null;
+      }
+      
+      window.acmeConfig = {
+        appUrl: getAppUrl(),
+        enabled: {{ block.settings.enable_checkout_popup | json }},
+        shop: '{{ shop.permanent_domain }}'
+      };
+      window.acmeLoaderHtml = function () {
+        return (
+          '<div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#fff;">' +
+          '<p style="margin:0;font-family:Poppins,-apple-system,sans-serif;font-size:20px;font-weight:600;color:#111827;animation:acmeBreathe 2.4s ease-in-out infinite;">{{ shop.name | escape }}</p>' +
+          '<p style="margin:0;font-family:Poppins,-apple-system,sans-serif;font-size:11.5px;letter-spacing:.01em;background:linear-gradient(90deg,#9ca3af 30%,#111827 50%,#9ca3af 70%) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:acmeTextShine 2.4s linear infinite;">' +
+          'Secure checkout</p>' +
+          '<style>@keyframes acmeBreathe{0%,100%{opacity:.55;transform:scale(.985)}50%{opacity:1;transform:scale(1)}}' +
+          '@keyframes acmeTextShine{from{background-position:100% 0}to{background-position:-100% 0}}</style></div>'
+        );
+      };
+      if (window.acmeConfig.appUrl) {
+        var acmePreconnect = document.createElement('link');
+        acmePreconnect.rel = 'preconnect';
+        acmePreconnect.href = window.acmeConfig.appUrl;
+        document.head.appendChild(acmePreconnect);
+      }
+    </script>
+    
+    <script src="https://ebz-static.s3.ap-south-1.amazonaws.com/easecheckout/v2.0.0/easebuzz-checkout-v2.min.js" defer></script>
+    <script src="{{ 'acme-easebuzz-overlay.js' | asset_url }}" defer></script>
+    <script src="https://checkout.razorpay.com/v1/checkout.js" defer></script>
+    <script src="{{ 'acme-razorpay-overlay.js' | asset_url }}" defer></script>
+
+    <!-- Inline interceptor script (better than GoKwik's bloated approach) -->
+    <script>
+      (function() {
+        'use strict';
+
+        // Tracking: the shopper's last ad click (UTMs, fbclid, gclid) is kept for 7 days and handed
+        // to the checkout popup, together with Meta's _fbp/_fbc cookies. The popup's server saves it
+        // on the order and uses it for Meta Conversions API events.
+        var ACME_ATTR_KEY = 'acme-attribution';
+        var ACME_ATTR_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+        var ACME_ATTR_PARAMS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'utm_id', 'fbclid', 'gclid'];
+
+        function captureAcmeAttribution() {
+          try {
+            var search = new URLSearchParams(window.location.search);
+            var params = {};
+            var found = false;
+            ACME_ATTR_PARAMS.forEach(function (key) {
+              var value = search.get(key);
+              if (value) {
+                params[key] = String(value).slice(0, 300);
+                found = true;
+              }
+            });
+            if (!found) return;
+            var now = Date.now();
+            var record = {
+              params: params,
+              landing_page: (window.location.origin + window.location.pathname + window.location.search).slice(0, 1000),
+              referrer: String(document.referrer || '').slice(0, 500),
+              ts: now
+            };
+            if (params.fbclid) record.fbc = 'fb.1.' + now + '.' + params.fbclid;
+            localStorage.setItem(ACME_ATTR_KEY, JSON.stringify(record));
+          } catch (_e) {}
+        }
+
+        function readAcmeCookie(name) {
+          try {
+            var parts = String(document.cookie || '').split('; ');
+            for (var i = 0; i < parts.length; i += 1) {
+              var eq = parts[i].indexOf('=');
+              if (eq > 0 && parts[i].slice(0, eq) === name) return decodeURIComponent(parts[i].slice(eq + 1));
+            }
+          } catch (_e) {}
+          return '';
+        }
+
+        function readAcmeAttribution() {
+          var record = null;
+          try {
+            var raw = localStorage.getItem(ACME_ATTR_KEY);
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              if (parsed && parsed.ts && Date.now() - Number(parsed.ts) < ACME_ATTR_TTL_MS) {
+                record = parsed;
+              } else {
+                localStorage.removeItem(ACME_ATTR_KEY);
+              }
+            }
+          } catch (_e) {}
+          var out = record
+            ? { params: record.params || {}, landing_page: record.landing_page || '', referrer: record.referrer || '', ts: record.ts }
+            : {};
+          var fbp = readAcmeCookie('_fbp');
+          var fbc = readAcmeCookie('_fbc') || (record && record.fbc) || '';
+          if (fbp) out.fbp = fbp;
+          if (fbc) out.fbc = fbc;
+          out.page_url = (window.location.origin + window.location.pathname).slice(0, 1000);
+          try {
+            var privacy = window.Shopify && window.Shopify.customerPrivacy;
+            if (privacy && typeof privacy.marketingAllowed === 'function') {
+              var allowed = privacy.marketingAllowed();
+              if (allowed === false) out.consent = false;
+              else if (allowed === true) out.consent = true;
+            }
+          } catch (_e) {}
+          return out;
+        }
+
+        // Browser copy of a checkout event, on the store's own Meta pixel (same event ID as the
+        // server copy, so Meta counts it once). Skipped when the store has no pixel loaded.
+        function fireAcmeMetaEvent(ev) {
+          try {
+            if (!ev || !ev.pixelId || !ev.name || typeof window.fbq !== 'function') return;
+            var pixelId = String(ev.pixelId);
+            window.__acmeFbPixels = window.__acmeFbPixels || {};
+            if (!window.__acmeFbPixels[pixelId]) {
+              var known = false;
+              try {
+                var state = typeof window.fbq.getState === 'function' ? window.fbq.getState() : null;
+                known = !!(state && state.pixels && state.pixels.some(function (p) { return String(p.id) === pixelId; }));
+              } catch (_e) {}
+              if (!known) window.fbq('init', pixelId);
+              window.__acmeFbPixels[pixelId] = true;
+            }
+            window.fbq(ev.custom ? 'trackSingleCustom' : 'trackSingle', pixelId, String(ev.name), ev.data || {}, {
+              eventID: String(ev.eventId || '')
+            });
+          } catch (_e) {}
+        }
+
+        captureAcmeAttribution();
+
+        // Wait for DOM and config
+        function init() {
+          if (!window.acmeConfig || !window.acmeConfig.enabled) {
+            console.log('Acme: Not enabled or config missing');
+            if (window.__acmeGuard && window.__acmeGuard.disable) window.__acmeGuard.disable();
+            return;
+          }
+          
+          let appUrl = String(window.acmeConfig.appUrl || '').trim().replace(/\/+$/, '');
+          
+          // If no URL, try to detect it
+          if (!appUrl || appUrl === 'https://your-app.ngrok.io') {
+            // Try localhost for local dev
+            appUrl = 'http://localhost:3000';
+            console.warn('Acme: Using default localhost:3000. For production, set App URL in theme editor.');
+          }
+          
+          // Update config with detected URL
+          window.acmeConfig.appUrl = appUrl;
+          
+          console.log('Acme: Initializing checkout interceptor', appUrl);
+          
+          // Abandoned-checkout recovery: ?acme_r=TOKEN on storefront
+          try {
+            const recoveryToken = new URLSearchParams(window.location.search).get('acme_r');
+            if (recoveryToken) {
+              fetch(appUrl + '/api/checkout/recovery/' + encodeURIComponent(recoveryToken), {
+                method: 'GET',
+                credentials: 'omit',
+                headers: { Accept: 'application/json' },
+              })
+                .then(function (res) { return res.json().then(function (body) { return { ok: res.ok, body: body }; }); })
+                .then(function (result) {
+                  if (!result.ok || !result.body || !result.body.ok) {
+                    console.warn('Acme: recovery link failed', result.body && result.body.error);
+                    return;
+                  }
+                  var payload = result.body;
+                  var modalParams = new URLSearchParams();
+                  if (payload.shop) modalParams.set('shop', payload.shop);
+                  if (payload.checkoutSessionId) modalParams.set('checkoutSessionId', payload.checkoutSessionId);
+                  modalParams.set('recovery', '1');
+                  if (payload.cartFingerprint) modalParams.set('cartFingerprint', payload.cartFingerprint);
+                  if (payload.discountCode) modalParams.set('discount', payload.discountCode);
+                  modalParams.set('cart', JSON.stringify(payload.cart || { currency: 'INR', items: [] }));
+                  showCheckoutModal(appUrl, payload.cart || { currency: 'INR', items: [] }, {
+                    checkoutSessionId: payload.checkoutSessionId,
+                    recovery: true,
+                    discountCode: payload.discountCode || '',
+                    cartFingerprint: payload.cartFingerprint || '',
+                    modalQuery: modalParams,
+                  });
+                  try {
+                    var clean = new URL(window.location.href);
+                    clean.searchParams.delete('acme_r');
+                    window.history.replaceState({}, '', clean.pathname + clean.search + clean.hash);
+                  } catch (_e) {}
+                })
+                .catch(function (err) {
+                  console.warn('Acme: recovery fetch error', err);
+                });
+            }
+          } catch (_e) {}
+
+          // Intercept all cart/checkout buttons
+          interceptCartButtons(appUrl);
+          
+          // Also intercept form submissions
+          interceptCartForms(appUrl);
+
+          // Buttons are wired: let the early tap guard (head embed) hand over any held tap.
+          // The guard keeps catching taps at window level after this (before other apps'
+          // document listeners, e.g. Avada Bundle's redirect to /checkout) and opens ours via open().
+          if (window.__acmeGuard) {
+            window.__acmeGuard.open = function (element) {
+              if (!element || !isCheckoutTrigger(element)) return false;
+              openCheckoutFromElement(element, appUrl);
+              return true;
+            };
+            if (window.__acmeGuard.markReady) window.__acmeGuard.markReady();
+          }
+
+          syncCartCheckoutStock();
+          enhanceCartCheckoutButtons();
+          
+          // Also intercept on window load (in case DOM was already ready)
+          setTimeout(() => {
+            interceptCartButtons(appUrl);
+            interceptCartForms(appUrl);
+            syncCartCheckoutStock();
+            enhanceCartCheckoutButtons();
+          }, 100);
+
+          setInterval(function () {
+            syncCartCheckoutStock();
+            enhanceCartCheckoutButtons();
+          }, 2500);
+        }
+        
+        
+        // Re-run on dynamic content (for AJAX cart updates)
+        const observer = new MutationObserver(function(mutations) {
+          if (window.acmeConfig && window.acmeConfig.enabled) {
+            interceptCartButtons(window.acmeConfig.appUrl);
+            interceptCartForms(window.acmeConfig.appUrl);
+            syncCartCheckoutStock();
+            enhanceCartCheckoutButtons();
+          }
+        });
+        
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true
+        });
+
+        document.addEventListener("cart:updated", function () {
+          syncCartCheckoutStock();
+        });
+        document.addEventListener("cart:refresh", function () {
+          syncCartCheckoutStock();
+        });        
+        function getButtonLabel(element) {
+          return String(
+            element?.textContent ||
+              element?.value ||
+              element?.getAttribute?.("aria-label") ||
+              "",
+          )
+            .replace(/\s+/g, " ")
+            .trim();
+        }
+
+        function isBuyControlDisabled(element) {
+          if (!element) return false;
+
+          if (element.disabled === true) return true;
+          if (String(element.getAttribute?.("aria-disabled") || "").toLowerCase() === "true") return true;
+
+          const classList = element.classList;
+          if (
+            classList &&
+            (classList.contains("disabled") ||
+              classList.contains("sold-out") ||
+              classList.contains("btn--sold-out") ||
+              classList.contains("is-disabled"))
+          ) {
+            return true;
+          }
+
+          const label = getButtonLabel(element).toLowerCase();
+          if (
+            label === "sold out" ||
+            label === "unavailable" ||
+            label.includes("sold out") ||
+            label.includes("out of stock")
+          ) {
+            return true;
+          }
+
+          // The native dynamic checkout button lives inside a wrapper
+          // (".shopify-payment-button") that Shopify itself marks unavailable
+          // when the selected variant can't be purchased.
+          const wrapper = element.closest?.(".shopify-payment-button");
+          if (wrapper?.classList?.contains("shopify-payment-button--unavailable")) {
+            return true;
+          }
+
+          return false;
+        }
+
+        function isAddToCartElement(element) {
+          if (!element) return false;
+          const name = String(element.getAttribute?.("name") || "").toLowerCase();
+          const label = getButtonLabel(element).toLowerCase();
+          const form = element.closest?.("form");
+          const formAction = String(form?.getAttribute?.("action") || form?.action || "").toLowerCase();
+
+          if (name === "add" && (label.includes("add to cart") || label === "add")) {
+            return true;
+          }
+          if (formAction.includes("/cart/add") && !label.includes("buy it now") && !label.includes("buy now")) {
+            return true;
+          }
+          if (label.includes("add to cart") || label === "add to bag" || label === "add to basket") {
+            return true;
+          }
+          return false;
+        }
+
+        function isCheckoutTrigger(element) {
+          if (!element || isAddToCartElement(element)) return false;
+
+          const tag = String(element.tagName || "").toLowerCase();
+          const name = String(element.getAttribute?.("name") || "").toLowerCase();
+          const href = String(element.getAttribute?.("href") || "").toLowerCase();
+          const label = getButtonLabel(element).toLowerCase();
+          const form = element.closest?.("form");
+          const formAction = String(form?.getAttribute?.("action") || form?.action || "").toLowerCase();
+
+          if (name === "checkout") return true;
+          if (tag === "a" && href.includes("/checkout")) return true;
+          if (label.includes("buy it now") || label === "buy now") return true;
+          if (label === "check out" || label === "checkout" || label.includes("proceed to checkout")) {
+            return true;
+          }
+          if (
+            element.matches?.(
+              '.cart__checkout-button, .cart-checkout, .checkout-button, #checkout, [data-checkout]',
+            )
+          ) {
+            return true;
+          }
+          if (formAction.includes("/checkout")) return true;
+          return false;
+        }
+
+        /** Opens our checkout for a Buy now / Check out control (disabled / out-of-stock controls do nothing). */
+        function openCheckoutFromElement(element, appUrl) {
+          if (isBuyControlDisabled(element) || element.classList.contains("acme-cart-checkout-disabled")) {
+            return;
+          }
+
+          const form = element.closest?.("form");
+          const label = getButtonLabel(element).toLowerCase();
+          const isBuyNow = label.includes("buy it now") || label.includes("buy now");
+
+          if (isBuyNow && form) {
+            buyNowFromForm(appUrl, form);
+          } else {
+            getCartDataAfterUpdate()
+              .then((cartData) => {
+                if (cartHasOutOfStockItems(cartData)) {
+                  applyCartCheckoutDisabledState(true);
+                  return;
+                }
+                showCheckoutModal(appUrl, cartData);
+              })
+              .catch(() => showCheckoutModal(appUrl, {}));
+          }
+        }
+
+        function bindCheckoutOpen(element, appUrl, options) {
+          if (!element || element.dataset.acmeIntercepted) return;
+          element.dataset.acmeIntercepted = "true";
+
+          element.addEventListener(
+            "click",
+            function (e) {
+              if (!isCheckoutTrigger(element)) return;
+
+              e.preventDefault();
+              e.stopPropagation();
+              e.stopImmediatePropagation();
+              openCheckoutFromElement(element, appUrl);
+              return false;
+            },
+            true,
+          );
+        }
+
+        function cartHasOutOfStockItems(cart) {
+          const items = Array.isArray(cart?.items) ? cart.items : [];
+          return items.some(function (item) {
+            return item && item.available === false;
+          });
+        }
+
+        function getCartCheckoutButtons() {
+          const selectors = [
+            'button[name="checkout"]',
+            'input[name="checkout"]',
+            'a[href*="/checkout"]',
+            '.cart__checkout-button',
+            '.cart-checkout',
+            '.checkout-button',
+            '#checkout',
+            '[data-checkout]',
+            'form[action*="/checkout"] button[type="submit"]',
+            'form[action*="/checkout"] input[type="submit"]',
+          ];
+          const found = [];
+          selectors.forEach(function (selector) {
+            try {
+              document.querySelectorAll(selector).forEach(function (el) {
+                if (!el || found.indexOf(el) !== -1) return;
+                if (isAddToCartElement(el)) return;
+                const label = getButtonLabel(el).toLowerCase();
+                if (label.includes("buy it now") || label.includes("buy now")) return;
+                if (!isCheckoutTrigger(el) && el.getAttribute("name") !== "checkout") return;
+                found.push(el);
+              });
+            } catch (_e) {}
+          });
+          return found;
+        }
+
+        function ensureOosCheckoutHint(anchor) {
+          if (!anchor || !anchor.parentElement) return null;
+          let hint = anchor.parentElement.querySelector(":scope > .acme-oos-checkout-hint");
+          if (!hint) {
+            hint = document.createElement("p");
+            hint.className = "acme-oos-checkout-hint";
+            hint.textContent = "Remove out of stock items first";
+            anchor.insertAdjacentElement("afterend", hint);
+          }
+          return hint;
+        }
+
+        function applyCartCheckoutDisabledState(disabled) {
+          getCartCheckoutButtons().forEach(function (btn) {
+            if (disabled) {
+              btn.classList.add("acme-cart-checkout-disabled");
+              btn.setAttribute("aria-disabled", "true");
+              if ("disabled" in btn) btn.disabled = true;
+              ensureOosCheckoutHint(btn);
+            } else {
+              btn.classList.remove("acme-cart-checkout-disabled");
+              btn.removeAttribute("aria-disabled");
+              if ("disabled" in btn) btn.disabled = false;
+              const hint = btn.parentElement && btn.parentElement.querySelector(":scope > .acme-oos-checkout-hint");
+              if (hint) hint.remove();
+            }
+          });
+        }
+
+        let cartStockSyncToken = 0;
+        function syncCartCheckoutStock() {
+          const token = ++cartStockSyncToken;
+          getCartData().then(function (cart) {
+            if (token !== cartStockSyncToken) return;
+            applyCartCheckoutDisabledState(cartHasOutOfStockItems(cart));
+          });
+        }
+
+        function enhanceCartCheckoutButtons() {
+          const badges = window.ACME_PAYMENT_BADGES_SRC || null;
+          getCartCheckoutButtons().forEach(function (btn) {
+            if (!btn || btn.dataset.acmeCartEnhanced === "true") return;
+            if (btn.tagName === "INPUT") return;
+
+            let textTarget = btn.querySelector(".acme-cart-checkout-label");
+            if (!textTarget) {
+              textTarget = document.createElement("span");
+              textTarget.className = "acme-cart-checkout-label";
+              textTarget.textContent = (btn.textContent || "Check out").replace(/\s+/g, " ").trim() || "Check out";
+              btn.textContent = "";
+              btn.appendChild(textTarget);
+            }
+
+            btn.classList.add("acme-cart-checkout-btn");
+            btn.style.display = "inline-flex";
+            btn.style.alignItems = "center";
+            btn.style.justifyContent = "center";
+            btn.style.gap = "0.35em";
+
+            if (!btn.querySelector(".acme-payment-badges") && Array.isArray(badges) && badges.length) {
+              const stack = document.createElement("span");
+              stack.className = "acme-payment-badges";
+              badges.forEach(function (badge) {
+                const wrap = document.createElement("span");
+                wrap.className = "acme-payment-badges__badge";
+                const img = document.createElement("img");
+                img.src = badge.src;
+                img.alt = badge.alt || "";
+                img.loading = "lazy";
+                wrap.appendChild(img);
+                stack.appendChild(wrap);
+              });
+              btn.insertBefore(stack, textTarget);
+            }
+
+            btn.dataset.acmeCartEnhanced = "true";
+          });
+        }
+        function interceptCartButtons(appUrl) {
+          const selectors = [
+            'button[name="checkout"]',
+            'input[name="checkout"]',
+            'a[href*="/checkout"]',
+            '.cart__checkout-button',
+            '.cart-checkout',
+            '.checkout-button',
+            '#checkout',
+            '[data-checkout]',
+            '.shopify-payment-button button',
+            'form[action*="/cart/add"] button[type="submit"]',
+            'form[action*="/cart/add"] input[type="submit"]',
+            'form[action*="/checkout"] button[type="submit"]',
+            'form[action*="/checkout"] input[type="submit"]',
+          ];
+
+          selectors.forEach((selector) => {
+            try {
+              document.querySelectorAll(selector).forEach((element) => {
+                bindCheckoutOpen(element, appUrl);
+              });
+            } catch (e) {
+              console.debug("Acme: Selector failed:", selector);
+            }
+          });
+        }
+
+        function interceptCartForms(appUrl) {
+          document
+            .querySelectorAll('form[action*="/checkout"]')
+            .forEach((form) => {
+              if (form.dataset.acmeIntercepted) return;
+              form.dataset.acmeIntercepted = "true";
+              form.addEventListener(
+                "submit",
+                function (e) {
+                  if (isBuyControlDisabled(e.submitter)) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
+                    return false;
+                  }
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.stopImmediatePropagation();
+                  getCartDataAfterUpdate()
+                    .then((cartData) => showCheckoutModal(appUrl, cartData))
+                    .catch(() => showCheckoutModal(appUrl, {}));
+                },
+                true,
+              );
+            });
+
+          document.querySelectorAll('form[action*="/cart/add"]').forEach((form) => {
+            const hasBuyNow = Array.from(
+              form.querySelectorAll('button, input[type="submit"]'),
+            ).some((btn) => {
+              const text = getButtonLabel(btn).toLowerCase();
+              return text.includes("buy it now") || text.includes("buy now");
+            });
+            if (!hasBuyNow || form.dataset.acmeIntercepted) return;
+            form.dataset.acmeIntercepted = "true";
+            form.addEventListener(
+              "submit",
+              function (e) {
+                const submitter = e.submitter;
+                const submitterLabel = getButtonLabel(submitter).toLowerCase();
+                if (
+                  submitter &&
+                  !submitterLabel.includes("buy it now") &&
+                  !submitterLabel.includes("buy now")
+                ) {
+                  return;
+                }
+                if (isBuyControlDisabled(submitter)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.stopImmediatePropagation();
+                  return false;
+                }
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                buyNowFromForm(appUrl, form);
+              },
+              true,
+            );
+          });
+        }
+
+        function getCartData() {
+          return fetch("/cart.js")
+            .then((res) => res.json())
+            .catch(() => ({}));
+        }
+
+        // Buy now: put the popup (with its spinner) on screen at once, then add the item.
+        // /cart/add.js returns JSON; the plain form action redirects to the full cart page (~2s).
+        function showCheckoutPending() {
+          if (document.getElementById('acme-modal-overlay')) return;
+          const overlay = document.createElement('div');
+          overlay.id = 'acme-modal-overlay';
+          const modal = document.createElement('div');
+          modal.id = 'acme-modal-content';
+          modal.style.position = 'relative';
+          modal.innerHTML = window.acmeLoaderHtml();
+          overlay.appendChild(modal);
+          document.body.appendChild(overlay);
+        }
+
+        function buyNowFromForm(appUrl, form) {
+          showCheckoutPending();
+          fetch('/cart/add.js', {
+            method: 'POST',
+            headers: { Accept: 'application/json' },
+            body: new FormData(form),
+          })
+            .then(() => getCartData())
+            .then((cart) =>
+              Array.isArray(cart?.items) && cart.items.length > 0 ? cart : getCartDataAfterUpdate(),
+            )
+            .then((cartData) => showCheckoutModal(appUrl, cartData))
+            .catch(() => showCheckoutModal(appUrl, {}));
+        }
+
+        async function getCartDataAfterUpdate() {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            const cart = await getCartData();
+            if (Array.isArray(cart?.items) && cart.items.length > 0) {
+              return cart;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          return getCartData();
+        }
+        
+        function showCheckoutModal(appUrl, cartData, options) {
+          // Remove existing modal if any
+          const existing = document.getElementById('acme-modal-overlay');
+          if (existing) {
+            existing.remove();
+          }
+          
+          const shopDomain = window.acmeConfig?.shop || 
+                             window.Shopify?.shop || 
+                             window.location.hostname.replace('.myshopify.com', '') ||
+                             '';
+          
+          // Create modal overlay
+          const overlay = document.createElement('div');
+          overlay.id = 'acme-modal-overlay';
+          overlay.style.overscrollBehavior = 'contain';
+          
+          const modal = document.createElement('div');
+          modal.id = 'acme-modal-content';
+          modal.style.overscrollBehavior = 'contain';
+
+          const previousBodyOverflow = document.body.style.overflow;
+          const previousHtmlOverflow = document.documentElement.style.overflow;
+          document.body.style.overflow = 'hidden';
+          document.documentElement.style.overflow = 'hidden';
+
+          const restoreScroll = () => {
+            document.body.style.overflow = previousBodyOverflow;
+            document.documentElement.style.overflow = previousHtmlOverflow;
+          };
+          
+          // Check if appUrl is valid
+          if (!appUrl || appUrl === 'https://your-app.ngrok.io') {
+            console.error('Acme: Invalid app URL:', appUrl);
+            modal.innerHTML = `
+              <div style="padding: 40px; text-align: center; color: #6b7280;">
+                <p style="font-size: 16px; margin-bottom: 8px; color: #dc2626;">Configuration Error</p>
+                <p style="font-size: 14px; margin-bottom: 16px;">App URL is not configured. Please set it in Theme Editor → App Embeds → Acme Checkout Popup</p>
+                <button onclick="this.closest('#acme-modal-overlay').remove()" style="padding: 8px 16px; background: #1f2937; color: white; border: none; border-radius: 6px; cursor: pointer;">Close</button>
+              </div>
+            `;
+            overlay.appendChild(modal);
+            document.body.appendChild(overlay);
+            return;
+          }
+          
+          // Create a compact cart payload for modal rendering.
+          const compactCart = {
+            currency: cartData?.currency || 'INR',
+            items: Array.isArray(cartData?.items) ? cartData.items.map(item => ({
+              id: item.variant_id || item.id || item.variantId,
+              variantId: item.variant_id || item.id || item.variantId,
+              key: item.key,
+              title: item.product_title || item.title || '',
+              variantTitle: item.variant_title || item.variantTitle || '',
+              sku: item.sku || '',
+              quantity: item.quantity || 1,
+              linePrice: item.final_line_price ?? item.line_price ?? item.linePrice ?? 0,
+              image: item.featured_image?.url || item.image || null,
+              available: typeof item.available === 'boolean' ? item.available : true,
+            })) : []
+          };
+          const cartFingerprint = (options && options.cartFingerprint) || compactCart.items
+            .map((item) => `${item.variantId || item.id}:${item.quantity}`)
+            .sort()
+            .join('|');
+          let modalParams;
+          if (options && options.modalQuery instanceof URLSearchParams) {
+            modalParams = options.modalQuery;
+          } else {
+            modalParams = new URLSearchParams();
+            if (shopDomain) {
+              modalParams.set('shop', shopDomain);
+            }
+            modalParams.set('cart', JSON.stringify(compactCart));
+            if (cartFingerprint) {
+              modalParams.set('cartFingerprint', cartFingerprint);
+            }
+            if (options && options.checkoutSessionId) {
+              modalParams.set('checkoutSessionId', String(options.checkoutSessionId));
+            }
+            if (options && options.recovery) {
+              modalParams.set('recovery', '1');
+            }
+            if (options && options.discountCode) {
+              modalParams.set('discount', String(options.discountCode));
+            }
+          }
+          if (options && options.paymentMethod) {
+            modalParams.set('pm', String(options.paymentMethod));
+          }
+
+          try {
+            const sessionStorageKey = 'acme-checkout-session:' + String(shopDomain || '').trim();
+            const fingerprintStorageKey = 'acme-checkout-cart-fingerprint:' + String(shopDomain || '').trim();
+            const previousFingerprint = sessionStorage.getItem(fingerprintStorageKey);
+            if (previousFingerprint && cartFingerprint && previousFingerprint !== cartFingerprint) {
+              sessionStorage.removeItem(sessionStorageKey);
+              localStorage.removeItem(sessionStorageKey);
+            }
+            if (cartFingerprint) {
+              sessionStorage.setItem(fingerprintStorageKey, cartFingerprint);
+            }
+          } catch (_e) {
+            // ignore
+          }
+
+          const appBase = String(appUrl || '').trim().replace(/\/+$/, '');
+          const modalUrl = `${appBase}/checkout/modal?${modalParams.toString()}`;
+          console.log('Acme: Loading modal from:', modalUrl);
+
+          const iframe = document.createElement('iframe');
+
+          // Add loading indicator overlay
+          const loadingDiv = document.createElement('div');
+          loadingDiv.id = 'acme-loading';
+          loadingDiv.style.cssText = 'position: absolute; inset: 0; z-index: 1;';
+          loadingDiv.innerHTML = window.acmeLoaderHtml();
+          
+          iframe.src = modalUrl;
+          // allow-same-origin: Prisma/Vite dev tools and Web OTP may touch storage; without it, sandboxed iframes throw SecurityError.
+          iframe.setAttribute(
+            'sandbox',
+            'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox'
+          );
+          iframe.setAttribute(
+            'allow',
+            "otp-credentials *; publickey-credentials-get *; clipboard-read; clipboard-write; geolocation"
+          );
+          iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
+          iframe.style.width = '100%';
+          iframe.style.height = '100%';
+          iframe.style.minHeight = '100%';
+          iframe.style.border = 'none';
+          iframe.style.borderRadius = '0';
+          iframe.style.position = 'relative';
+          iframe.style.zIndex = '2';
+          iframe.style.display = 'block';
+          iframe.style.overflow = 'hidden';
+          iframe.style.overscrollBehavior = 'contain';
+          
+          // Show content when iframe loads
+          iframe.onload = function() {
+            console.log('Acme: Modal iframe loaded successfully');
+            // Hide loading indicator
+            if (loadingDiv.parentNode) {
+              loadingDiv.remove();
+            }
+          };
+          
+          // Handle iframe load errors (note: onerror doesn't work for iframes, so we use timeout)
+          // Timeout fallback - if iframe doesn't load in 10 seconds, show error
+          const timeoutId = setTimeout(function() {
+            if (document.getElementById('acme-loading')) {
+              console.error('Acme: Iframe load timeout');
+              modal.innerHTML = `
+                <div style="padding: 40px; text-align: center; color: #6b7280;">
+                  <p style="font-size: 16px; margin-bottom: 8px; color: #dc2626;">Timeout Error</p>
+                  <p style="font-size: 14px; margin-bottom: 8px;">The checkout modal took too long to load</p>
+                  <p style="font-size: 12px; color: #9ca3af; margin-bottom: 16px;">Please check your App URL: ${appUrl}</p>
+                  <p style="font-size: 12px; color: #9ca3af; margin-bottom: 16px;">Trying to load: ${modalUrl}</p>
+                  <button onclick="this.closest('#acme-modal-overlay').remove()" style="padding: 8px 16px; background: #1f2937; color: white; border: none; border-radius: 6px; cursor: pointer;">Close</button>
+                </div>
+              `;
+            }
+          }, 10000);
+          
+          // Clear timeout when iframe loads
+          iframe.onload = function() {
+            clearTimeout(timeoutId);
+            console.log('Acme: Modal iframe loaded successfully');
+            // Hide loading indicator
+            if (loadingDiv.parentNode) {
+              loadingDiv.remove();
+            }
+          };
+          
+          // Append loading indicator and iframe
+          modal.style.position = 'relative';
+          modal.appendChild(loadingDiv);
+          modal.appendChild(iframe);
+          
+          // Handle messages from iframe
+          const messageHandler = function(event) {
+            // For development, allow messages from ngrok, localhost, or same origin
+            try {
+              const appOrigin = new URL(appUrl).origin;
+              if (event.origin === appOrigin) {
+                // Same origin - allow
+              } else if (appUrl.includes('ngrok') || appUrl.includes('localhost') || event.origin.includes('localhost') || event.origin.includes('127.0.0.1')) {
+                // Development - allow localhost/ngrok
+              } else {
+                return; // Different origin in production - block
+              }
+            } catch (e) {
+              // Invalid URL - allow for dev
+              if (!appUrl.includes('localhost') && !appUrl.includes('ngrok')) {
+                return;
+              }
+            }
+            
+            var acmeMessage = event.data && typeof event.data === 'object' ? event.data : {};
+            if (acmeMessage.type === 'acme-attribution-request') {
+              try {
+                var replyOrigin = '*';
+                try { replyOrigin = new URL(appUrl).origin; } catch (_e) {}
+                if (event.source && typeof event.source.postMessage === 'function') {
+                  event.source.postMessage(
+                    { type: 'acme-attribution', attribution: readAcmeAttribution() },
+                    replyOrigin
+                  );
+                }
+              } catch (_e) {}
+              return;
+            }
+            if (acmeMessage.type === 'acme-track' && Array.isArray(acmeMessage.events)) {
+              acmeMessage.events.slice(0, 5).forEach(fireAcmeMetaEvent);
+              return;
+            }
+
+            if (event.data.type === 'acme-checkout-session-id') {
+              try {
+                const sessionShop = String(event.data.shop || shopDomain || '').trim();
+                const sessionId = String(event.data.sessionId || '').trim();
+                if (sessionShop && sessionId) {
+                  sessionStorage.setItem('acme-checkout-session:' + sessionShop, sessionId);
+                  localStorage.setItem('acme-checkout-session:' + sessionShop, sessionId);
+                }
+              } catch (_e) {
+                // ignore
+              }
+            }
+
+            if (event.data.type === 'acme-close-modal') {
+              overlay.remove();
+              restoreScroll();
+              window.removeEventListener('message', messageHandler);
+            }
+            
+            if (event.data.type === 'acme-redirect-checkout') {
+              restoreScroll();
+              window.location.href = event.data.checkoutUrl;
+            }
+
+            if (event.data.type === 'acme-order-complete' && event.data.statusPageUrl) {
+              restoreScroll();
+              window.removeEventListener('message', messageHandler);
+              const overlayEl = document.getElementById('acme-modal-overlay');
+              if (overlayEl) overlayEl.remove();
+              window.location.assign(event.data.statusPageUrl);
+            }
+          };
+          
+          window.addEventListener('message', messageHandler);
+          
+          // Append modal to overlay (iframe will be added on load)
+          overlay.appendChild(modal);
+          
+          // Clicking the dark area outside the checkout does not close it (desktop): shoppers
+          // leave only through the checkout's own controls (or ESC).
+
+          // Close on ESC key
+          const escHandler = function(e) {
+            if (e.key === 'Escape' && document.getElementById('acme-modal-overlay')) {
+              overlay.remove();
+              restoreScroll();
+              window.removeEventListener('message', messageHandler);
+              document.removeEventListener('keydown', escHandler);
+            }
+          };
+          document.addEventListener('keydown', escHandler);
+          
+          document.body.appendChild(overlay);
+        }
+
+        // Public hook for storefront widgets (EMI badge "Buy on EMI"): add the item, then open
+        // the checkout popup with the given payment method preselected.
+        window.AcmeCheckout = window.AcmeCheckout || {};
+        window.AcmeCheckout.buyNow = async function (opts) {
+          const appUrl = window.acmeConfig && window.acmeConfig.appUrl;
+          const variantId = Number(opts && opts.variantId);
+          if (!appUrl || !variantId) return false;
+          const quantity = Math.max(1, Number(opts && opts.quantity) || 1);
+          const paymentMethod = String((opts && opts.paymentMethod) || '').trim();
+          try {
+            const existing = await getCartData();
+            const inCart = Array.isArray(existing?.items) && existing.items.some((item) => Number(item.variant_id) === variantId);
+            if (!inCart) {
+              await fetch('/cart/add.js', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                body: JSON.stringify({ items: [{ id: variantId, quantity }] }),
+              });
+            }
+          } catch (_e) {
+            // fall through: open checkout with whatever the cart has
+          }
+          const cartData = await getCartDataAfterUpdate();
+          showCheckoutModal(appUrl, cartData, paymentMethod ? { paymentMethod } : undefined);
+          return true;
+        };
+
+        // This script sits at the end of <body>, so the buttons above are already parsed:
+        // start now instead of waiting for every deferred script (DOMContentLoaded).
+        // Later buttons are picked up by the MutationObserver above and the re-run on DOMContentLoaded.
+        init();
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', function () {
+            if (!window.acmeConfig || !window.acmeConfig.enabled) return;
+            interceptCartButtons(window.acmeConfig.appUrl);
+            interceptCartForms(window.acmeConfig.appUrl);
+            syncCartCheckoutStock();
+            enhanceCartCheckoutButtons();
+          });
+        }
+      })();
+    </script>
+  {% else %}
+    <script>
+      // Checkout popup is turned off: release the early tap guard so Shopify checkout works normally.
+      if (window.__acmeGuard && window.__acmeGuard.disable) window.__acmeGuard.disable();
+    </script>
+  {% endif %}
+</div>
+
+<style>
+  /* Modal overlay styles */
+  #acme-modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.6);
+    z-index: 999999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  }
+  
+  #acme-modal-content {
+    background: white;
+    border-radius: 0;
+    width: 95%;
+    max-width: 600px;
+    height: 90%;
+    min-height: 600px;
+    max-height: 95vh;
+    overflow: hidden;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+  
+  #acme-modal-content iframe {
+    width: 100%;
+    height: 100%;
+    min-height: 100%;
+    border: none;
+  }
+  
+  @media (max-width: 768px) {
+    #acme-modal-overlay {
+      align-items: stretch;
+      justify-content: stretch;
+    }
+
+    #acme-modal-content {
+      width: 100%;
+      max-width: 100%;
+      height: 100%;
+      max-height: 100%;
+      min-height: 100%;
+      border-radius: 0;
+    }
+
+    #acme-modal-content iframe {
+      width: 100%;
+      min-height: 100%;
+      height: 100%;
+    }
+  }
+
+  /* Out-of-stock safety net: make disabled buy controls look (and stay) unclickable,
+     independent of whether custom "Buy Now" styling below is turned on. */
+  .shopify-payment-button__button--unbranded:disabled,
+  .shopify-payment-button__button--unbranded[aria-disabled="true"],
+  .shopify-payment-button--unavailable .shopify-payment-button__button {
+    opacity: 0.45 !important;
+    cursor: not-allowed !important;
+    pointer-events: none !important;
+    filter: grayscale(0.3);
+  }
+
+  .acme-cart-checkout-btn {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 0.4em !important;
+  }
+
+  .acme-cart-checkout-disabled,
+  .acme-cart-checkout-disabled.acme-cart-checkout-btn {
+    opacity: 0.45 !important;
+    cursor: not-allowed !important;
+    pointer-events: none !important;
+    filter: grayscale(0.25);
+  }
+
+  .acme-oos-checkout-hint {
+    margin: 6px 0 0;
+    text-align: center;
+    font-size: 11px;
+    line-height: 1.3;
+    font-weight: 600;
+    color: #b91c1c;
+  }
+</style>
+
+{% comment %}
+  Fixed payment-method badge stack shown to the left of the native
+  "Buy it now" button's text. Not merchant-configurable by design.
+{% endcomment %}
+<style>
+  .acme-payment-badges {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    margin-right: 0.5em;
+    line-height: 0;
+  }
+
+  .acme-payment-badges__badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1em;
+    height: 1em;
+    border-radius: 50%;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.12);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+    overflow: hidden;
+    box-sizing: border-box;
+    padding: 0.03em;
+    flex-shrink: 0;
+  }
+
+  .acme-payment-badges__badge + .acme-payment-badges__badge {
+    margin-left: -0.35em;
+  }
+
+  .acme-payment-badges__badge img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  {% if block.settings.buy_now_light_sweep %}
+  @keyframes acme-label-sweep {
+    from { background-position: 100% center; }
+    to { background-position: -100% center; }
+  }
+
+  /* One slow, wide bright band on the label. Matching ends keep the loop smooth. */
+  .acme-buy-now-label--sweep {
+    display: inline-block;
+    background-image: linear-gradient(
+      100deg,
+      rgba(255, 255, 255, 0.55) 0%,
+      rgba(255, 255, 255, 0.55) 18%,
+      rgba(255, 255, 255, 0.9) 32%,
+      #ffffff 42%,
+      #ffffff 58%,
+      rgba(255, 255, 255, 0.9) 68%,
+      rgba(255, 255, 255, 0.55) 82%,
+      rgba(255, 255, 255, 0.55) 100%
+    );
+    background-size: 220% 100%;
+    background-repeat: repeat-x;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: {{ block.settings.buy_now_text_color | default: '#ffffff' }};
+    animation: acme-label-sweep 2.8s linear infinite;
+  }
+  {% endif %}
+</style>
+<script>
+  (function () {
+    "use strict";
+    var ACME_PAYMENT_BADGES = [
+      { src: "{{ 'acme-badge-gpay.png' | asset_url }}", alt: "Google Pay" },
+      { src: "{{ 'acme-badge-phonepe.png' | asset_url }}", alt: "PhonePe" },
+      { src: "{{ 'acme-badge-paytm.png' | asset_url }}", alt: "Paytm" }
+    ];
+    window.ACME_PAYMENT_BADGES_SRC = ACME_PAYMENT_BADGES;
+    // Blank means "keep Shopify's default button text". Cap length so the button
+    // doesn't overflow with payment badges beside the label.
+    var ACME_BUY_NOW_LABEL_MAX = 18;
+    var ACME_BUY_NOW_LABEL = String({{ block.settings.buy_now_label_override | json }} || "")
+      .trim()
+      .slice(0, ACME_BUY_NOW_LABEL_MAX);
+
+    function buildBadgeStack() {
+      var stack = document.createElement("span");
+      stack.className = "acme-payment-badges";
+      ACME_PAYMENT_BADGES.forEach(function (badge) {
+        var wrap = document.createElement("span");
+        wrap.className = "acme-payment-badges__badge";
+        var img = document.createElement("img");
+        img.src = badge.src;
+        img.alt = badge.alt;
+        img.loading = "lazy";
+        wrap.appendChild(img);
+        stack.appendChild(wrap);
+      });
+      return stack;
+    }
+
+    // Badges + label override are applied together, in one pass, for one button,
+    // so there's no race between two separate scripts both hunting for "the" span.
+    function enhanceBuyNowButtons() {
+      document
+        .querySelectorAll(".shopify-payment-button__button--unbranded")
+        .forEach(function (btn) {
+          if (btn.dataset.acmeEnhanced) return;
+          if (!btn.textContent.trim()) return;
+
+          var textTarget = btn.querySelector("span");
+          if (!textTarget) {
+            // Some themes render the label as a raw text node with no wrapping
+            // span. Wrap it ourselves so we always have a real child element to
+            // use as the insertBefore reference (inserting "before the button
+            // itself" is invalid and throws, silently killing the badge insert).
+            textTarget = document.createElement("span");
+            textTarget.textContent = btn.textContent;
+            btn.textContent = "";
+            btn.appendChild(textTarget);
+          }
+
+          if (ACME_BUY_NOW_LABEL && textTarget.textContent.trim()) {
+            textTarget.textContent = ACME_BUY_NOW_LABEL;
+          }
+
+          textTarget.classList.add("acme-buy-now-label");
+          {% if block.settings.buy_now_light_sweep %}
+          textTarget.classList.add("acme-buy-now-label--sweep");
+          {% endif %}
+
+          btn.style.display = "inline-flex";
+          btn.style.alignItems = "center";
+          btn.style.justifyContent = "center";
+          btn.insertBefore(buildBadgeStack(), textTarget);
+
+          btn.dataset.acmeEnhanced = "true";
+        });
+    }
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", enhanceBuyNowButtons);
+    } else {
+      enhanceBuyNowButtons();
+    }
+
+    // Shopify renders the dynamic checkout button asynchronously (and
+    // re-renders it on variant change), so keep watching for it.
+    new MutationObserver(enhanceBuyNowButtons).observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+  })();
+</script>
+
+{% comment %}
+  Fixed trust caption below the native dynamic checkout button area.
+  Not merchant-configurable by design.
+{% endcomment %}
+<style>
+  .acme-secure-caption {
+    margin-top: 6px;
+    text-align: center;
+    font-size: 8px;
+    line-height: 1.3;
+    letter-spacing: -0.4px;
+    color: #6b7280;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  }
+
+  .acme-secure-caption__mark {
+    width: 9px;
+    height: 9px;
+    display: inline-block;
+    vertical-align: middle;
+    flex-shrink: 0;
+    object-fit: contain;
+  }
+</style>
+<script>
+  (function () {
+    "use strict";
+
+    function buildSecureCaption() {
+      var caption = document.createElement("div");
+      caption.className = "acme-secure-caption";
+
+      // White-label: no platform mark under the Buy now button.
+      caption.appendChild(document.createTextNode("100% secured payments"));
+      return caption;
+    }
+
+    function insertSecureCaption() {
+      document.querySelectorAll(".shopify-payment-button").forEach(function (wrapper) {
+        if (wrapper.dataset.acmeCaptioned) return;
+        if (!wrapper.querySelector("button, [role='button']")) return;
+
+        wrapper.insertAdjacentElement("afterend", buildSecureCaption());
+        wrapper.dataset.acmeCaptioned = "true";
+      });
+    }
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", insertSecureCaption);
+    } else {
+      insertSecureCaption();
+    }
+
+    // The dynamic checkout button renders asynchronously (and re-renders on
+    // variant change), so keep watching for it like the interceptor does.
+    new MutationObserver(insertSecureCaption).observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+  })();
+</script>
+
+{% if block.settings.reskin_buy_now_button %}
+  {% comment %}
+    Reskin Shopify's native "Buy it now" dynamic checkout button.
+    Outer black rectangle is almost always a parent wrapper from the theme —
+    CSS alone often loses to theme specificity, so we also strip via inline JS.
+  {% endcomment %}
+  <style>
+    /* Clip viewport: stroke scaled outside this never shows */
+    .shopify-payment-button {
+      overflow: hidden !important;
+      border: 0 !important;
+      outline: 0 !important;
+      box-shadow: none !important;
+      border-radius: {{ block.settings.buy_now_border_radius }}px !important;
+      background: {{ block.settings.buy_now_bg_color }} !important;
+      /* Match typical Dawn / product-form submit height */
+      min-height: 4.5rem !important;
+    }
+
+    .shopify-payment-button__button--unbranded {
+      background-color: {{ block.settings.buy_now_bg_color }} !important;
+      background-image: none !important;
+      color: {{ block.settings.buy_now_text_color }} !important;
+      border: 0 !important;
+      outline: 0 !important;
+      box-shadow: none !important;
+      border-radius: {{ block.settings.buy_now_border_radius }}px !important;
+      width: 100% !important;
+      min-height: 4.5rem !important;
+      height: 100% !important;
+      padding-top: 1rem !important;
+      padding-bottom: 1rem !important;
+      margin: 0 !important;
+      /* Slightly larger than clip window → stroke sits outside and is cut off */
+      transform: scale(1.08) !important;
+      transform-origin: center center !important;
+      opacity: 1 !important;
+      transition: none !important;
+      -webkit-appearance: none !important;
+      appearance: none !important;
+    }
+
+    .shopify-payment-button__button--unbranded:hover,
+    .shopify-payment-button__button--unbranded:focus,
+    .shopify-payment-button__button--unbranded:active,
+    .shopify-payment-button__button--unbranded:focus-visible {
+      background-color: {{ block.settings.buy_now_bg_color }} !important;
+      color: {{ block.settings.buy_now_text_color }} !important;
+      border: 0 !important;
+      outline: 0 !important;
+      box-shadow: none !important;
+      transform: scale(1.08) !important;
+      opacity: 1 !important;
+      filter: none !important;
+    }
+
+  </style>
+  <script>
+    (function () {
+      "use strict";
+      var BTN_COLOR = {{ block.settings.buy_now_bg_color | json }};
+      var BTN_RADIUS = {{ block.settings.buy_now_border_radius | json }} + "px";
+
+      function nukeBuyNowStroke() {
+        // Match height to the sibling "Add to cart" button when present.
+        var addToCart =
+          document.querySelector('form[action*="/cart/add"] button[name="add"]') ||
+          document.querySelector(".product-form__submit") ||
+          document.querySelector('button[name="add"]');
+        var matchHeight = addToCart ? Math.round(addToCart.getBoundingClientRect().height) : 0;
+        if (matchHeight < 44) matchHeight = 72; // fallback ~4.5rem
+
+        document.querySelectorAll(".shopify-payment-button").forEach(function (wrap) {
+          wrap.style.setProperty("overflow", "hidden", "important");
+          wrap.style.setProperty("border", "0", "important");
+          wrap.style.setProperty("outline", "0", "important");
+          wrap.style.setProperty("box-shadow", "none", "important");
+          wrap.style.setProperty("border-radius", BTN_RADIUS, "important");
+          wrap.style.setProperty("background-color", BTN_COLOR, "important");
+          wrap.style.setProperty("min-height", matchHeight + "px", "important");
+          wrap.style.setProperty("height", matchHeight + "px", "important");
+        });
+
+        document
+          .querySelectorAll(".shopify-payment-button__button--unbranded")
+          .forEach(function (btn) {
+            btn.style.setProperty("background-color", BTN_COLOR, "important");
+            btn.style.setProperty("border", "0", "important");
+            btn.style.setProperty("outline", "0", "important");
+            btn.style.setProperty("box-shadow", "none", "important");
+            btn.style.setProperty("border-radius", BTN_RADIUS, "important");
+            btn.style.setProperty("width", "100%", "important");
+            btn.style.setProperty("min-height", matchHeight + "px", "important");
+            btn.style.setProperty("height", matchHeight + "px", "important");
+            btn.style.setProperty("margin", "0", "important");
+            // Scale past the clip edge so any stroke is cut off without shrinking height
+            btn.style.setProperty("transform", "scale(1.08)", "important");
+            btn.style.setProperty("transform-origin", "center center", "important");
+          });
+      }
+
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", nukeBuyNowStroke);
+      } else {
+        nukeBuyNowStroke();
+      }
+      new MutationObserver(nukeBuyNowStroke).observe(document.body, {
+        childList: true,
+        subtree: true,
+      });
+    })();
+  </script>
+{% endif %}
+
+{%- if block.settings.show_emi_badge and request.page_type == 'product' and product -%}
+  {%- assign sc_emi_variant = product.selected_or_first_available_variant -%}
+  <style>
+    :root{--sc-emi-btn-bg:{{ block.settings.buy_now_bg_color }};--sc-emi-btn-fg:{{ block.settings.buy_now_text_color }}}
+    .sc-emi{position:relative;margin:14px 0 6px;font-family:inherit;color:#111}
+    .sc-emi[hidden]{display:none}
+    .sc-emi__card{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#fff;border:1px solid #ececec;border-radius:10px;padding:12px 14px;cursor:pointer}
+    .sc-emi__tag{position:absolute;top:-9px;left:-4px;background:#4a9a4a;color:#fff;font-size:10px;font-weight:700;letter-spacing:.06em;padding:2px 7px;border-radius:3px 3px 3px 0}
+    .sc-emi__tag:after{content:"";position:absolute;left:0;bottom:-4px;border-top:4px solid #2f6b2f;border-left:4px solid transparent}
+    .sc-emi__line1{font-size:17px;line-height:1.3}
+    @media(max-width:420px){.sc-emi__line1{font-size:15px}.sc-emi__line2{font-size:12px}.sc-emi__btn{padding:10px 12px;font-size:13px}}
+    .sc-emi__amt{color:#4a9a4a;font-weight:700}
+    .sc-emi__months{white-space:nowrap}
+    .sc-emi__line2{font-size:12.5px;margin-top:3px;color:#444}
+    .sc-emi__line2 b{color:#111}
+    .sc-emi__link{color:#1a56db;text-decoration:underline;margin-left:6px;white-space:nowrap}
+    .sc-emi__btn{flex-shrink:0;background:var(--sc-emi-btn-bg,#111);color:var(--sc-emi-btn-fg,#fff);border:0;border-radius:8px;padding:11px 16px;font:inherit;font-size:14px;font-weight:600;cursor:pointer}
+    .sc-emi__btn:disabled{opacity:.6;cursor:default}
+    .sc-emi-ov{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:2147483000;display:flex;align-items:flex-end;justify-content:center}
+    @media(min-width:640px){.sc-emi-ov{align-items:center}}
+    .sc-emi-sheet{background:#fff;width:100%;max-width:460px;max-height:86vh;overflow:auto;border-radius:16px 16px 0 0;padding:16px 16px 20px;font-family:inherit;color:#111}
+    @media(min-width:640px){.sc-emi-sheet{border-radius:16px}}
+    .sc-emi-sheet__head{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+    .sc-emi-sheet__title{font-size:16px;font-weight:700}
+    .sc-emi-sheet__x{border:0;background:#f2f2f2;border-radius:50%;width:30px;height:30px;font-size:16px;cursor:pointer}
+    .sc-emi-sheet__sub{font-size:12.5px;color:#666;margin-bottom:12px}
+    .sc-emi-bank{border:1px solid #ececec;border-radius:12px;margin-bottom:10px;overflow:hidden}
+    .sc-emi-bank__row{display:flex;align-items:center;gap:10px;padding:11px 12px;cursor:pointer}
+    .sc-emi-bank__logo{width:38px;height:38px;border-radius:50%;background:#f3f4f6;display:flex;align-items:center;justify-content:center;font-size:9.5px;font-weight:800;color:#555;flex-shrink:0}
+    .sc-emi-bank__name{font-size:12.5px;color:#666}
+    .sc-emi-bank__from{font-size:14.5px;font-weight:700}
+    .sc-emi-bank__toggle{margin-left:auto;color:#1a56db;font-size:12.5px;white-space:nowrap}
+    .sc-emi-table{width:100%;border-collapse:collapse;font-size:12.5px}
+    .sc-emi-table th{background:#f6f6f6;color:#666;font-weight:500;padding:7px 6px;text-align:right}
+    .sc-emi-table td{padding:8px 6px;border-top:1px solid #f0f0f0;text-align:right}
+    .sc-emi-table th:first-child,.sc-emi-table td:first-child{text-align:left;padding-left:12px}
+    .sc-emi-table th:last-child,.sc-emi-table td:last-child{padding-right:12px}
+    .sc-emi-sheet__foot{font-size:11.5px;color:#888;margin-top:6px}
+    .sc-emi-sheet__cta{width:100%;margin-top:12px;background:var(--sc-emi-btn-bg,#111);color:var(--sc-emi-btn-fg,#fff);border:0;border-radius:10px;padding:13px;font:inherit;font-weight:600;font-size:15px;cursor:pointer}
+  </style>
+  <script>
+    window.acmeEmiConfig = {
+      variantId: {{ sc_emi_variant.id | json }},
+      price: {{ sc_emi_variant.price | json }},
+      variants: {{ product.variants | json }}
+    };
+  </script>
+  <script src="{{ 'acme-emi-badge.js' | asset_url }}" defer></script>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Checkout Popup",
+  "target": "body",
+  "settings": [
+    {
+      "type": "header",
+      "content": "Acme Checkout Settings"
+    },
+    {
+      "type": "checkbox",
+      "id": "enable_checkout_popup",
+      "label": "Enable Checkout Popup",
+      "default": true,
+      "info": "Intercepts cart/checkout button clicks to show custom checkout flow"
+    },
+    {
+      "type": "text",
+      "id": "app_url",
+      "label": "App URL",
+      "default": "",
+      "info": "Your app's backend URL (e.g., https://your-app.com or ngrok URL for local dev)"
+    },
+    {
+      "type": "header",
+      "content": "Buy Now Button Styling"
+    },
+    {
+      "type": "checkbox",
+      "id": "reskin_buy_now_button",
+      "label": "Restyle the \"Buy it now\" button",
+      "default": false,
+      "info": "Applies your brand colors to Shopify's native dynamic checkout button. Wallet buttons (Shop Pay, GPay, PayPal) are left untouched."
+    },
+    {
+      "type": "color",
+      "id": "buy_now_bg_color",
+      "label": "Background color",
+      "default": "#111111"
+    },
+    {
+      "type": "color",
+      "id": "buy_now_text_color",
+      "label": "Text color",
+      "default": "#ffffff"
+    },
+    {
+      "type": "range",
+      "id": "buy_now_border_radius",
+      "label": "Corner radius",
+      "min": 0,
+      "max": 30,
+      "step": 1,
+      "unit": "px",
+      "default": 8
+    },
+    {
+      "type": "text",
+      "id": "buy_now_label_override",
+      "label": "Custom button label",
+      "info": "Max 18 characters. Leave blank to keep Shopify's default \"Buy it now\" text.",
+      "placeholder": "Buy it now"
+    },
+    {
+      "type": "checkbox",
+      "id": "buy_now_light_sweep",
+      "label": "Light sweep on label text",
+      "default": true,
+      "info": "Soft shimmer/sweep across the button label only (not the button background)."
+    },
+    {
+      "type": "header",
+      "content": "EMI badge"
+    },
+    {
+      "type": "checkbox",
+      "id": "show_emi_badge",
+      "label": "Show EMI badge on product pages",
+      "default": false,
+      "info": "Shows the lowest monthly credit-card EMI under the price (products from ₹1,500). \"Buy on EMI\" opens the checkout with EMI selected."
+    }
+  ]
+}
+{% endschema %}
+

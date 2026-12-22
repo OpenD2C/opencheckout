@@ -1,0 +1,226 @@
+{% comment %}
+  Acme Early Tap Guard - App Embed Block (head)
+  Loads first in <head>. Until the main checkout popup script is ready, it catches
+  Buy it now / Check out taps (so Shopify's native checkout can't open), shows a small
+  loader, then replays the tap into our checkout once ready.
+  Never falls back to Shopify checkout: if ours is still not ready after the wait, it asks the
+  shopper to tap again. Only when the Acme popup embed is turned off does it stand aside.
+{% endcomment %}
+{% if block.settings.enabled %}
+
+<style>
+  #acme-early-loader{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.55);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+  #acme-early-loader .sel-box{display:flex;align-items:center;gap:10px;padding:12px 18px;border-radius:999px;background:#111;color:#fff;font:600 14px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.18)}
+  #acme-early-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483646;padding:12px 18px;border-radius:12px;background:#111;color:#fff;font:600 14px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.18);max-width:90vw;text-align:center}
+  #acme-early-loader .sel-spin{width:16px;height:16px;border-radius:50%;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;animation:sel-spin .8s linear infinite}
+  @keyframes sel-spin{to{transform:rotate(360deg)}}
+</style>
+<script>
+(function () {
+  if (window.__acmeGuard) return;
+  var WAIT_MS = {{ block.settings.fallback_seconds | default: 10 | times: 1000 }};
+  var G = (window.__acmeGuard = { ready: false, off: false, pending: null, replaying: false });
+
+  function labelOf(el) {
+    return String(el.textContent || el.value || el.getAttribute("aria-label") || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  // Mirrors the main interceptor's isCheckoutTrigger (Add to cart is never caught).
+  function isCheckoutTrigger(el) {
+    var tag = el.tagName.toLowerCase();
+    var label = labelOf(el);
+    var name = String(el.getAttribute("name") || "").toLowerCase();
+    var form = el.closest ? el.closest("form") : null;
+    var action = String((form && form.getAttribute("action")) || "").toLowerCase();
+    if (name === "add" || label.indexOf("add to cart") > -1 || label === "add to bag" || label === "add to basket") return false;
+    if (action.indexOf("/cart/add") > -1 && label.indexOf("buy it now") < 0 && label.indexOf("buy now") < 0) return false;
+    if (name === "checkout") return true;
+    if (tag === "a" && String(el.getAttribute("href") || "").toLowerCase().indexOf("/checkout") > -1) return true;
+    if (label.indexOf("buy it now") > -1 || label === "buy now") return true;
+    if (label === "check out" || label === "checkout" || label.indexOf("proceed to checkout") > -1) return true;
+    if (el.matches && el.matches(".cart__checkout-button, .cart-checkout, .checkout-button, #checkout, [data-checkout]")) return true;
+    if (action.indexOf("/checkout") > -1 && (tag === "button" || tag === "input")) return true;
+    return false;
+  }
+
+  function isDisabled(el) {
+    return !!el.disabled || String(el.getAttribute("aria-disabled")) === "true";
+  }
+
+  function findTrigger(event) {
+    var path = event.composedPath ? event.composedPath() : [event.target];
+    for (var i = 0; i < path.length; i++) {
+      var el = path[i];
+      if (!el || el.nodeType !== 1) continue;
+      var tag = el.tagName.toLowerCase();
+      if (tag === "button" || tag === "a" || (tag === "input" && /submit|button/.test(el.type)) || el.getAttribute("role") === "button") {
+        return isCheckoutTrigger(el) ? el : null;
+      }
+    }
+    return null;
+  }
+
+  function block(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }
+
+  function showLoader() {
+    if (document.getElementById("acme-early-loader") || !document.body) return;
+    var wrap = document.createElement("div");
+    wrap.id = "acme-early-loader";
+    wrap.innerHTML = '<div class="sel-box"><span class="sel-spin"></span><span>Opening secure checkout…</span></div>';
+    document.body.appendChild(wrap);
+  }
+
+  function hideLoader() {
+    var el = document.getElementById("acme-early-loader");
+    if (el) el.remove();
+  }
+
+  function showToast(text) {
+    if (!document.body) return;
+    var old = document.getElementById("acme-early-toast");
+    if (old) old.remove();
+    var t = document.createElement("div");
+    t.id = "acme-early-toast";
+    t.textContent = text;
+    document.body.appendChild(t);
+    setTimeout(function () {
+      if (t.isConnected) t.remove();
+    }, 4000);
+  }
+
+  // Acme popup embed turned off (its block is not on the page): stand aside for Shopify.
+  function popupEmbedMissing() {
+    return document.readyState !== "loading" && !document.getElementById("acme-checkout-embed");
+  }
+
+  function hold(target, form) {
+    // Latest tap wins; it stays queued until our checkout is ready.
+    G.pending = { el: target, form: form || null };
+    clearTimeout(G.timer);
+    var toast = document.getElementById("acme-early-toast");
+    if (toast) toast.remove();
+    showLoader();
+    G.timer = setTimeout(function () {
+      if (popupEmbedMissing()) {
+        G.off = true;
+        release();
+        return;
+      }
+      // Still not ready: never hand over to Shopify checkout. Keep the tap queued (it opens
+      // our checkout as soon as it is ready) and tell the shopper it is still loading.
+      hideLoader();
+      showToast("Still loading secure checkout — please tap again in a moment.");
+    }, WAIT_MS);
+  }
+
+  function release() {
+    var p = G.pending;
+    G.pending = null;
+    clearTimeout(G.timer);
+    hideLoader();
+    var toast = document.getElementById("acme-early-toast");
+    if (toast) toast.remove();
+    if (!p) return;
+    if (G.open && !G.off && p.el && p.el.isConnected && G.open(p.el)) return;
+    G.replaying = true;
+    try {
+      if (p.el && p.el.isConnected) p.el.click();
+      else if (p.form && p.form.isConnected) p.form.requestSubmit ? p.form.requestSubmit() : p.form.submit();
+    } finally {
+      G.replaying = false;
+    }
+  }
+
+  function guarding() {
+    return !G.ready && !G.off && !G.replaying;
+  }
+
+  // Window capture runs before every document listener, so other apps that also grab the
+  // checkout button (e.g. Avada Bundle → location.href = "/checkout") never see the tap,
+  // whichever script loaded first.
+  window.addEventListener(
+    "click",
+    function (e) {
+      if (G.off || G.replaying) return;
+      var trigger = findTrigger(e);
+      if (!trigger) return;
+      if (isDisabled(trigger)) {
+        block(e);
+        return;
+      }
+      if (G.ready) {
+        // Older popup script without open(): leave it to its own button listeners.
+        if (!G.open) return;
+        if (G.open(trigger)) block(e);
+        return;
+      }
+      block(e);
+      hold(trigger, null);
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "submit",
+    function (e) {
+      if (!guarding()) return;
+      var form = e.target;
+      var action = String((form && form.getAttribute && form.getAttribute("action")) || "").toLowerCase();
+      if (action.indexOf("/checkout") < 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      hold(e.submitter || form.querySelector('[name="checkout"], [type="submit"]'), form);
+    },
+    true,
+  );
+
+  // Called by the main checkout popup script once its buttons are wired up.
+  G.markReady = function () {
+    G.ready = true;
+    if (G.pending) release();
+  };
+  // Called when the main checkout popup is turned off: stop guarding immediately.
+  G.disable = function () {
+    G.off = true;
+    if (G.pending) release();
+  };
+})();
+</script>
+
+
+
+{% endif %}
+
+{% schema %}
+{
+  "name": "Checkout Early Tap Guard",
+  "target": "head",
+  "settings": [
+    {
+      "type": "checkbox",
+      "id": "enabled",
+      "label": "Catch early Buy now / Checkout taps",
+      "default": true,
+      "info": "Until the Acme checkout has loaded, taps on Buy it now / Check out wait for it. They never open Shopify checkout."
+    },
+    {
+      "type": "range",
+      "id": "fallback_seconds",
+      "label": "Ask shopper to tap again after (seconds)",
+      "info": "Taps never go to Shopify checkout. If Acme checkout is still loading after this long, the shopper is asked to tap again.",
+      "min": 5,
+      "max": 20,
+      "step": 1,
+      "default": 10
+    }
+  ]
+}
+{% endschema %}

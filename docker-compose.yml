@@ -1,0 +1,18 @@
+# Local Postgres for OpenCheckout.
+# Usage: docker compose up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: opencheckout-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: opencheckout
+      POSTGRES_PASSWORD: opencheckout
+      POSTGRES_DB: opencheckout
+    volumes:
+      - opencheckout_pgdata:/var/lib/postgresql/data
+
+volumes:
+  opencheckout_pgdata:
